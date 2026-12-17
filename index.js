@@ -45,28 +45,82 @@ function alwaysLog(msg) {
 }
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// 创建运行文件夹：依次尝试多个候选目录，选第一个真正可写的，避免平台工作目录缺失/只读导致崩溃
+// 启动后台进程并如实报告成功/失败（原先 nohup ... >/dev/null 2>&1 & 会吞掉所有错误，导致"is running"是假的）
+function startBackground(name, bin, args) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let p;
+    try {
+      p = spawn(path.resolve(bin), args, { stdio: 'ignore', detached: true });
+    } catch (e) {
+      alwaysLog(`${name} spawn failed: ${e.message}`);
+      return resolve(false);
+    }
+    p.on('error', (e) => {
+      alwaysLog(`${name} failed to start: ${e.code || ''} ${e.message}`);
+      if (!settled) { settled = true; resolve(false); }
+    });
+    p.on('exit', (code, sig) => {
+      alwaysLog(`${name} exited code=${code} signal=${sig}`);
+      if (!settled) { settled = true; resolve(false); }
+    });
+    setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        p.unref();
+        alwaysLog(`${name} is running (pid ${p.pid})`);
+        resolve(true);
+      }
+    }, 1500);
+  });
+}
+
+// 创建运行文件夹：依次尝试多个候选目录，选第一个「可写且可执行」的目录
+// （很多容器平台的 /tmp 是 noexec，二进制 chmod 成功但执行时会 EACCES）
 function pickWorkDir() {
   const candidates = [
     process.env.FILE_PATH,
     path.join(__dirname, '.npm'),
+    '/app/.npm',
+    '/opt/.npm',
+    '/usr/local/share/.npm',
+    '/var/tmp/.npm',
+    path.join(os.homedir() || '/root', '.npm'),
+    '/home/.npm',
+    '/run/.npm',
     path.join(os.tmpdir(), '.npm'),
     '/tmp/.npm',
     '/dev/shm/.npm',
-    path.join(os.homedir() || '/', '.npm-argo'),
   ].filter(Boolean);
 
+  let writableOnly = null;
+  const tried = new Set();
   for (const c of candidates) {
+    if (tried.has(c)) continue;
+    tried.add(c);
     try {
       const abs = path.isAbsolute(c) ? c : path.resolve(c); // 工作目录丢失时 resolve 会抛错，进入下一个候选
       fs.mkdirSync(abs, { recursive: true });
-      const probe = path.join(abs, '.write_test');
-      fs.writeFileSync(probe, 'ok');
+      const probe = path.join(abs, '.exec_test.sh');
+      fs.writeFileSync(probe, '#!/bin/sh\nexit 0\n');
+      fs.chmodSync(probe, 0o755);
+      try {
+        execFileSync(probe, [], { stdio: 'ignore', timeout: 5000 });
+      } catch (e) {
+        try { fs.unlinkSync(probe); } catch (_) { /* 忽略 */ }
+        alwaysLog(`[init] "${abs}" is writable but NOT executable (${e.code || e.message}), skipping`);
+        if (!writableOnly) writableOnly = abs;
+        continue;
+      }
       fs.unlinkSync(probe);
       return abs;
     } catch (e) {
       alwaysLog(`[init] work dir "${c}" not usable: ${e.code || ''} ${e.message}`);
     }
+  }
+  if (writableOnly) {
+    alwaysLog(`[init] WARNING: no executable directory found, falling back to ${writableOnly}; binaries will likely fail with EACCES`);
+    return writableOnly;
   }
   try {
     return fs.mkdtempSync(path.join(os.tmpdir(), 'argo-'));
@@ -627,63 +681,33 @@ uuid: ${UUID}`;
 
       fs.writeFileSync(path.join(FILE_PATH, 'config.yaml'), configYaml);
 
-      const command = `nohup ${phpPath} -c "${FILE_PATH}/config.yaml" >/dev/null 2>&1 &`;
-      try {
-        await exec(command);
-        console.log(`${phpName} is running`);
-        await sleep(1000);
-      } catch (error) {
-        console.error(`php running error: ${error}`);
-      }
+      await startBackground(phpName, phpPath, ['-c', path.join(FILE_PATH, 'config.yaml')]);
     } else {
       let NEZHA_TLS = '';
       const tlsPorts = ['443', '8443', '2096', '2087', '2083', '2053'];
       if (tlsPorts.includes(NEZHA_PORT)) {
         NEZHA_TLS = '--tls';
       }
-      const command = `nohup ${npmPath} -s ${NEZHA_SERVER}:${NEZHA_PORT} -p ${NEZHA_KEY} ${NEZHA_TLS} --disable-auto-update --report-delay 4 --skip-conn --skip-procs >/dev/null 2>&1 &`;
-      try {
-        await exec(command);
-        console.log(`${npmName} is running`);
-        await sleep(1000);
-      } catch (error) {
-        console.error(`npm running error: ${error}`);
-      }
+      const nzArgs = ['-s', `${NEZHA_SERVER}:${NEZHA_PORT}`, '-p', NEZHA_KEY];
+      if (NEZHA_TLS) nzArgs.push(NEZHA_TLS);
+      nzArgs.push('--disable-auto-update', '--report-delay', '4', '--skip-conn', '--skip-procs');
+      await startBackground(npmName, npmPath, nzArgs);
     }
   } else {
     console.log('NEZHA variable is empty,skip running');
   }
 
   // 运行xr-ay
-  const command1 = `nohup ${webPath} -c ${FILE_PATH}/config.json >/dev/null 2>&1 &`;
-  try {
-    await exec(command1);
-    console.log(`${webName} is running`);
-    await sleep(1000);
-  } catch (error) {
-    console.error(`web running error: ${error}`);
-  }
+  await startBackground(webName, webPath, ['-c', path.join(FILE_PATH, 'config.json')]);
 
   // 运行cloud-fared
   if (fs.existsSync(botPath)) {
     await runDiagnostics();
 
     if (ARGO_AUTH.match(/^[A-Z0-9a-z=]{120,250}$/)) {
-      const args = `tunnel --edge-ip-version auto --no-autoupdate --protocol http2 run --token ${ARGO_AUTH}`;
-      try {
-        await exec(`nohup "${path.resolve(botPath)}" ${args} >/dev/null 2>&1 &`);
-        console.log(`${botName} is running`);
-      } catch (error) {
-        console.error(`Error executing command: ${error}`);
-      }
+      await startBackground(botName, botPath, ['tunnel', '--edge-ip-version', 'auto', '--no-autoupdate', '--protocol', 'http2', 'run', '--token', ARGO_AUTH]);
     } else if (ARGO_AUTH.match(/TunnelSecret/)) {
-      const args = `tunnel --edge-ip-version auto --config "${path.resolve(FILE_PATH, 'tunnel.yml')}" run`;
-      try {
-        await exec(`nohup "${path.resolve(botPath)}" ${args} >/dev/null 2>&1 &`);
-        console.log(`${botName} is running`);
-      } catch (error) {
-        console.error(`Error executing command: ${error}`);
-      }
+      await startBackground(botName, botPath, ['tunnel', '--edge-ip-version', 'auto', '--config', path.resolve(FILE_PATH, 'tunnel.yml'), 'run']);
     } else {
       // 临时隧道：直接 spawn，读取 stdout/stderr，不依赖 boot.log
       quickTunnel = startQuickTunnel();
